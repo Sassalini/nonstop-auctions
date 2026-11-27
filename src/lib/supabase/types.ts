@@ -137,7 +137,7 @@ export type Database = {
       fulfilment_orders: TableDefinition<FulfilmentOrder, never, never>;
       listing_fulfilment_terms: TableDefinition<{ lot_id: string; details: FulfilmentTerms }, never, never>;
       seller_stripe_test_accounts: TableDefinition<{ seller_id: string; stripe_account: string }, never, never>;
-      seller_stripe_test_provisioning: TableDefinition<{ seller_id: string; id: string; platform_account: string; created_at: string; stripe_account: string | null }, never, never>;
+      seller_stripe_test_provisioning: TableDefinition<{ seller_id: string; id: string; platform_account: string; created_at: string; stripe_account: string | null; api_version: 1 | 2; successor_id: string | null; successor_created_at: string | null; rejected_request_id: string | null; retry_approved_at: string | null }, never, never>;
       stripe_checkout_attempts: TableDefinition<StripeCheckoutAttempt, never, never>;
       stripe_payment_events: TableDefinition<{ id: string; attempt_id: string; kind: string; processed_at: string }, never, never>;
       conversations: TableDefinition<Conversation, never, never>;
@@ -305,7 +305,7 @@ export type Database = {
     };
     Views: Record<string, never>;
     Functions: {
-      reserve_seller_stripe_test_account: { Args: { p_seller: string; p_platform: string }; Returns: Json };
+      reserve_seller_stripe_test_account_v2: { Args: { p_seller: string; p_platform: string }; Returns: Json };
       bind_seller_stripe_test_account: { Args: { p_seller: string; p_reservation: string; p_platform: string; p_account: string }; Returns: string };
       unread_message_count: { Args: Record<string, never>; Returns: number };
       transaction_action: { Args: { action: string; payload?: Json }; Returns: Json };

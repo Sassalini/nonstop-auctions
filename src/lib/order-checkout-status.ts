@@ -4,6 +4,7 @@ import {
   stripeTestClients, testCheckoutSessionState, testSellerAccount, verifiedTestIntent, verifyTestCheckout,
 } from "./stripe-test";
 import type { BuyerCheckoutStatus, FulfilmentOrder } from "./transactions";
+import { readSellerTestAccount } from "./seller-stripe-onboarding";
 
 // Called only after the server has authenticated the winning buyer and checked order eligibility.
 export async function buyerCheckoutStatus(order: FulfilmentOrder): Promise<BuyerCheckoutStatus> {
@@ -29,7 +30,8 @@ export async function buyerCheckoutStatus(order: FulfilmentOrder): Promise<Buyer
 
     const accountId = attempt?.stripe_account ?? await testSellerAccount(admin, order.seller_id);
     if (!accountId) return unavailable("Online payments are unavailable until the seller sets up Stripe. Contact the seller.");
-    if (!sellerCanAcceptTestPayments(await stripe.accounts.retrieve(accountId))) {
+    const account = await readSellerTestAccount({ stripe, admin }, order.seller_id, accountId);
+    if (!account || !sellerCanAcceptTestPayments(account)) {
       return unavailable("The seller’s Stripe account cannot accept payments yet. Contact the seller to complete or review their Stripe setup.");
     }
     if (attempt) return { kind: attempt.session_id ? "continue" : "recover" };

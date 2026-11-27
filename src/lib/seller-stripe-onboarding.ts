@@ -3,7 +3,9 @@ import type Stripe from "stripe";
 import { stripeTestClients, testSellerAccount } from "./stripe-test";
 
 type Clients = ReturnType<typeof stripeTestClients>;
-type Reservation = { id?: string; stripe_account?: string; may_create?: boolean; new_reservation?: boolean };
+type Reservation = { id?: string; stripe_account?: string; may_create?: boolean; new_reservation?: boolean; api_version?: 1 | 2 };
+type Account = Stripe.Account | Stripe.V2.Core.Account;
+const accountIncludes = ["configuration.merchant", "defaults", "identity", "requirements"] as const;
 
 type RecoveryReason = "platform_mismatch" | "invalid_reservation" | "account_mismatch" |
   "ambiguous_accounts" | "incomplete_scan" | "expired_unresolved";
@@ -16,140 +18,166 @@ export class SellerSetupRecoveryRequired extends Error {
 }
 
 export async function requireStripeSandbox(stripe: Clients["stripe"]) {
-  // Account objects have no livemode field. Verify the API request's mode using
-  // the platform balance, in addition to the sk_test_ configuration guard.
   if ((await stripe.balance.retrieve()).livemode !== false) throw new Error("Sandbox required");
 }
 
-function validateProvisionedAccount(account: Stripe.Account, reservationId: string) {
-  if (account.country !== "GB" || account.metadata?.nonstop_test_provisioning !== reservationId ||
-    account.controller?.fees?.payer !== "account" || account.controller?.losses?.payments !== "stripe" ||
-    account.controller?.requirement_collection !== "stripe" ||
-    account.controller?.stripe_dashboard?.type !== "full") throw new SellerSetupRecoveryRequired("account_mismatch");
+function validateProvisionedAccount(account: Account, reservationId: string) {
+  if (account.metadata?.nonstop_test_provisioning !== reservationId) {
+    throw new SellerSetupRecoveryRequired("account_mismatch");
+  }
+  const valid = account.object === "v2.core.account"
+    ? account.livemode === false && account.identity?.country?.toUpperCase() === "GB" &&
+      account.applied_configurations.includes("merchant") && account.dashboard === "full" &&
+      account.defaults?.responsibilities?.fees_collector === "stripe" &&
+      account.defaults.responsibilities.losses_collector === "stripe" &&
+      account.defaults.responsibilities.requirements_collector === "stripe"
+    : account.country === "GB" && account.controller?.fees?.payer === "account" &&
+      account.controller?.losses?.payments === "stripe" && account.controller?.requirement_collection === "stripe" &&
+      account.controller?.stripe_dashboard?.type === "full";
+  if (!valid) throw new SellerSetupRecoveryRequired("account_mismatch");
   return account;
 }
 
-// Read-only: also used by the status page and expired-link refresh. A mapping
-// alone must not bypass ownership/platform checks for automatically made accounts.
-export async function readSellerTestAccount({ stripe, admin }: Clients, sellerId: string) {
+function retrieveV2(stripe: Clients["stripe"], id: string) {
+  return stripe.v2.core.accounts.retrieve(id, { include: [...accountIncludes] });
+}
+
+// Returns fresh Stripe state and verifies the existing seller mapping. Used for
+// seller status, onboarding and buyer checkout. It never creates a mapping.
+export async function readSellerTestAccount({ stripe, admin }: Clients, sellerId: string, expectedAccount?: string) {
   const accountId = await testSellerAccount(admin, sellerId);
   if (!accountId) return null;
+  if (expectedAccount && accountId !== expectedAccount) throw new SellerSetupRecoveryRequired("account_mismatch");
   const { data: intent, error } = await admin.from("seller_stripe_test_provisioning")
-    .select("id,platform_account,stripe_account").eq("seller_id", sellerId).maybeSingle();
+    .select("id,platform_account,stripe_account,api_version,successor_id").eq("seller_id", sellerId).maybeSingle();
   if (error) throw error;
-  // Check platform identity first: a wrong sandbox often returns resource_missing
-  // for the connected account, which would otherwise hide the actionable cause.
   if (intent && (await stripe.accounts.retrieve(null)).id !== intent.platform_account) {
     throw new SellerSetupRecoveryRequired("platform_mismatch");
   }
-  const account = await stripe.accounts.retrieve(accountId);
+  const account = intent?.api_version === 2 || intent?.successor_id
+    ? await retrieveV2(stripe, accountId)
+    : await stripe.accounts.retrieve(accountId);
   if (account.id !== accountId) throw new SellerSetupRecoveryRequired("account_mismatch");
   if (intent) {
     if (intent.stripe_account && intent.stripe_account !== accountId) throw new SellerSetupRecoveryRequired("account_mismatch");
-    validateProvisionedAccount(account, intent.id);
-  } else if (account.metadata?.nonstop_test_provisioning) {
-    // A generated account without this seller's intent cannot be treated as an
-    // operator mapping. Preserve the row and require an ownership investigation.
-    throw new SellerSetupRecoveryRequired("account_mismatch");
+    return validateProvisionedAccount(account, intent.successor_id ?? intent.id);
   }
+  if (account.metadata?.nonstop_test_provisioning) throw new SellerSetupRecoveryRequired("account_mismatch");
   return account;
 }
 
-async function recoverAccount(stripe: Clients["stripe"], reservationId: string) {
-  // Bounded scans keep Worker requests finite. An incomplete scan or no match
-  // never authorizes another create after the one-hour retry window.
-  let cursor: string | undefined;
-  let match: Stripe.Account | undefined;
-  for (let page = 0; page < 10; page++) {
-    const accounts = await stripe.accounts.list({ limit: 100, ...(cursor ? { starting_after: cursor } : {}) });
-    for (const account of accounts.data) {
-      if (account.metadata?.nonstop_test_provisioning !== reservationId) continue;
-      if (match && match.id !== account.id) throw new SellerSetupRecoveryRequired("ambiguous_accounts");
-      match = validateProvisionedAccount(account, reservationId);
-    }
-    if (!accounts.has_more) return match;
-    cursor = accounts.data.at(-1)?.id;
-    if (!cursor) break;
+async function recoverAccount(stripe: Clients["stripe"], id: string, version: 1 | 2) {
+  // Bounded scan. A missing account alone is never evidence that create failed.
+  const accounts: AsyncIterable<Account> = version === 2
+    ? stripe.v2.core.accounts.list({ limit: 100 })
+    : stripe.accounts.list({ limit: 100 });
+  let match: Account | undefined;
+  let count = 0;
+  for await (const account of accounts) {
+    if (++count > 1000) throw new SellerSetupRecoveryRequired("incomplete_scan");
+    if (account.metadata?.nonstop_test_provisioning !== id) continue;
+    if (match && match.id !== account.id) throw new SellerSetupRecoveryRequired("ambiguous_accounts");
+    match = version === 2 ? await retrieveV2(stripe, account.id) : account;
+    validateProvisionedAccount(match, id);
   }
-  throw new SellerSetupRecoveryRequired("incomplete_scan");
+  return match;
 }
 
-export async function getOrCreateSellerTestAccount({ stripe, admin }: Clients, sellerId: string) {
+async function bindAccount({ admin }: Clients, sellerId: string, id: string, platform: string, account: Account) {
+  validateProvisionedAccount(account, id);
+  if (account.object === "v2.core.account" && account.closed) throw new SellerSetupRecoveryRequired("account_mismatch");
+  const { data, error } = await admin.rpc("bind_seller_stripe_test_account", {
+    p_seller: sellerId, p_reservation: id, p_platform: platform, p_account: account.id,
+  });
+  if (error || data !== account.id) throw new Error("Seller mapping could not be saved");
+  return account;
+}
+
+async function reserve({ admin }: Clients, sellerId: string, platform: string) {
+  const { data, error } = await admin.rpc("reserve_seller_stripe_test_account_v2", { p_seller: sellerId, p_platform: platform });
+  if (error?.message === "Seller setup requires reconciliation") throw new SellerSetupRecoveryRequired("platform_mismatch");
+  if (error) throw error;
+  return data as Reservation | null;
+}
+
+export async function getOrCreateSellerTestAccount(clients: Clients, sellerId: string) {
+  const { stripe } = clients;
   await requireStripeSandbox(stripe);
-  const clients = { stripe, admin };
   const existing = await readSellerTestAccount(clients, sellerId);
-  if (existing) return existing.id;
-  const platform = await stripe.accounts.retrieve(null);
-  const { data, error } = await admin.rpc("reserve_seller_stripe_test_account", { p_seller: sellerId, p_platform: platform.id });
-  if (error) {
-    if (error.message === "Seller setup requires reconciliation") throw new SellerSetupRecoveryRequired("platform_mismatch");
-    throw error;
-  }
-  const reservation = data as Reservation | null;
-  if (reservation?.stripe_account) {
-    // Another request may have completed binding between our lookup and reserve.
-    const mapped = await readSellerTestAccount(clients, sellerId);
-    if (!mapped || mapped.id !== reservation.stripe_account) throw new SellerSetupRecoveryRequired("account_mismatch");
-    return mapped.id;
-  }
-  if (!reservation?.id) throw new SellerSetupRecoveryRequired();
-  const reservationId = reservation.id;
-  // Prefer recovery even within the retry window: a previous Worker may have
-  // created the account and died before binding. Never replay a known success.
-  // Migration 020 identifies the sole inserting request. Missing this flag
-  // (migration 019) safely falls back to recovery before any creation retry.
-  let account = reservation.new_reservation === true ? undefined : await recoverAccount(stripe, reservationId);
-  if (!account && reservation.may_create === true) {
-    // Refresh the database's decision after the potentially slow account scan.
-    // This reuses the same intent; it never renews its creation window.
-    const { data: retryData, error: retryError } = await admin.rpc("reserve_seller_stripe_test_account", { p_seller: sellerId, p_platform: platform.id });
-    if (retryError) {
-      if (retryError.message === "Seller setup requires reconciliation") throw new SellerSetupRecoveryRequired("platform_mismatch");
-      throw retryError;
+  if (existing) return existing;
+  const platform = (await stripe.accounts.retrieve(null)).id;
+  const reservation = await reserve(clients, sellerId, platform);
+  if (reservation?.stripe_account) return requireMappedAccount(clients, sellerId, reservation.stripe_account);
+  const id = reservation?.id;
+  const version = reservation?.api_version;
+  if (!id || (version !== 1 && version !== 2)) throw new SellerSetupRecoveryRequired();
+  let account = reservation.new_reservation ? undefined : await recoverAccount(stripe, id, version);
+  if (!account && version === 2 && reservation.may_create) {
+    // Recheck after scanning. A concurrent bind or an expired window precludes
+    // another create. All retries in the window share the same v2 key and body.
+    const retry = reservation.new_reservation ? reservation : await reserve(clients, sellerId, platform);
+    if (retry?.stripe_account) return requireMappedAccount(clients, sellerId, retry.stripe_account);
+    if (retry?.id !== id || retry.api_version !== 2 || retry.may_create !== true) {
+      throw new SellerSetupRecoveryRequired("expired_unresolved");
     }
-    const retry = retryData as Reservation | null;
-    if (retry?.stripe_account) {
-      const mapped = await readSellerTestAccount(clients, sellerId);
-      if (!mapped || mapped.id !== retry.stripe_account) throw new SellerSetupRecoveryRequired("account_mismatch");
-      return mapped.id;
-    }
-    if (retry?.id !== reservationId || retry?.may_create !== true) throw new SellerSetupRecoveryRequired("expired_unresolved");
     try {
-      // These v1 parameters must remain immutable for this reservation/version.
-      // Full Dashboard / seller fees / Stripe losses supports existing direct
-      // charges without introducing Express platform liability or transfers.
-      account = await stripe.accounts.create({
-        country: "GB",
-        controller: { fees: { payer: "account" }, losses: { payments: "stripe" },
-          requirement_collection: "stripe", stripe_dashboard: { type: "full" } },
-        capabilities: { card_payments: { requested: true } },
-        metadata: { nonstop_test_provisioning: reservationId },
-      }, { idempotencyKey: `nonstop-test-seller-v1-${reservationId}` });
+      account = await stripe.v2.core.accounts.create({
+        identity: { country: "GB" },
+        dashboard: "full",
+        defaults: { responsibilities: { fees_collector: "stripe", losses_collector: "stripe" } },
+        configuration: { merchant: { capabilities: { card_payments: { requested: true } } } },
+        metadata: { nonstop_test_provisioning: id },
+        include: [...accountIncludes],
+      }, { idempotencyKey: `nonstop-test-seller-v2-${id}` });
     } catch {
-      // Covers lost responses and cached Stripe 500s; absence is not proof that
-      // nothing was created. A later retry uses the same durable key.
-      account = await recoverAccount(stripe, reservationId);
+      account = await recoverAccount(stripe, id, 2);
       if (!account) throw new Error("Stripe setup could not be confirmed");
     }
   }
   if (!account) throw new SellerSetupRecoveryRequired("expired_unresolved");
-  validateProvisionedAccount(account, reservationId);
-  const { data: bound, error: bindError } = await admin.rpc("bind_seller_stripe_test_account", {
-    p_seller: sellerId, p_reservation: reservationId, p_platform: platform.id, p_account: account.id,
-  });
-  if (bindError || bound !== account.id) throw new Error("Seller mapping could not be saved");
-  return bound;
+  return bindAccount(clients, sellerId, id, platform, account);
 }
 
-export async function sellerTestAccountLink(stripe: Clients["stripe"], origin: string, accountId: string) {
-  const link = await stripe.accountLinks.create({
-    account: accountId, type: "account_onboarding",
+async function requireMappedAccount(clients: Clients, sellerId: string, accountId: string) {
+  const account = await readSellerTestAccount(clients, sellerId, accountId);
+  if (!account) throw new SellerSetupRecoveryRequired("account_mismatch");
+  return account;
+}
+
+export async function reconcileSellerAccountEvent(clients: Clients, accountId: string) {
+  const { stripe, admin } = clients;
+  const account = await retrieveV2(stripe, accountId);
+  const id = account.metadata?.nonstop_test_provisioning;
+  if (account.livemode !== false || account.closed || !id || !/^[a-f0-9-]{36}$/i.test(id)) return;
+  const { data, error } = await admin.from("seller_stripe_test_provisioning")
+    .select("seller_id,id,api_version,successor_id,platform_account,stripe_account")
+    .or(`successor_id.eq.${id},id.eq.${id}`).maybeSingle();
+  if (error) throw error;
+  if (!data || (data.successor_id ? data.successor_id !== id : data.api_version !== 2)) return;
+  if (data.stripe_account === accountId) return; // status is always read directly from Stripe
+  const platform = (await stripe.accounts.retrieve(null)).id;
+  if (platform !== data.platform_account || account.id !== accountId) throw new SellerSetupRecoveryRequired("platform_mismatch");
+  await bindAccount(clients, data.seller_id, id, platform, account);
+}
+
+export async function sellerTestAccountLink(stripe: Clients["stripe"], origin: string, account: Account) {
+  const urls = {
     refresh_url: `${origin}/account/seller-payments/refresh`,
     return_url: `${origin}/account/seller-payments`,
-  });
-  const url = new URL(link.url);
-  if (url.protocol !== "https:" || url.hostname !== "connect.stripe.com" || url.username || url.password) {
-    throw new Error("Invalid onboarding redirect");
+  };
+  let link: { url: string };
+  if (account.object === "v2.core.account") {
+    if (account.closed || account.livemode !== false) throw new SellerSetupRecoveryRequired("account_mismatch");
+    const v2Link = await stripe.v2.core.accountLinks.create({
+      account: account.id, use_case: { type: "account_onboarding", account_onboarding: urls },
+    });
+    if (v2Link.account !== account.id || v2Link.livemode !== false) throw new Error("Invalid sandbox onboarding link");
+    link = v2Link;
+  } else {
+    link = await stripe.accountLinks.create({ account: account.id, type: "account_onboarding", ...urls });
   }
+  const url = new URL(link.url);
+  if (url.protocol !== "https:" || url.port || url.username || url.password ||
+    !["connect.stripe.com", "accounts.stripe.com"].includes(url.hostname)) throw new Error("Invalid onboarding redirect");
   return link.url;
 }

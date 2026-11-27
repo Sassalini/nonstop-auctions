@@ -107,13 +107,28 @@ test('an open Stripe session keeps a payment action on a return URL and after re
 test('sandbox checkout opens for the winner and only a signed webhook settles it', async ({ page, context, browser, request }) => {
   test.skip(process.env.TEST_STRIPE_CHECKOUT !== '1', 'Runs with the explicit sandbox checkout fixture flag');
   const state = `${fixture}/state`;
-  await request.post(state, { data: { mode: 'checkout' } });
+  await request.post(state, { data: { mode: 'onboarding', checkoutAfterOnboarding: true } });
+  await context.route('https://accounts.stripe.com/**', route => route.fulfill({
+    contentType: 'text/html', body: '<h1>Hosted onboarding fixture</h1>',
+  }));
+  const seller = await context.newPage();
+  await signIn(seller, 'two@example.test');
+  await seller.goto('/account/seller-payments');
+  await seller.getByRole('button', { name: 'Set Up Seller Payments' }).click();
+  await expect(seller.getByRole('heading', { name: 'Hosted onboarding fixture' })).toBeVisible();
+  await seller.goto('/account/seller-payments');
+  await expect(seller.getByRole('heading', { name: 'Setup in progress' })).toBeVisible();
+  await seller.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await seller.close();
   const realtime = new RealtimeFixture();
   await realtime.attach(context);
   await context.route('https://checkout.stripe.com/**', route => route.fulfill({
     status: 200, contentType: 'text/html', body: '<h1>Hosted Checkout fixture</h1>',
   }));
   await signIn(page);
+  await expect(page.locator('#checkout').getByText(/seller's Stripe account cannot accept payments yet/)).toBeVisible();
+  await request.post(state, { data: { verification: 'ready' } });
+  await page.reload();
   await expect(page.getByText('Payment · Unpaid', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: checkoutButton })).toHaveCount(2);
   await expect(page.locator('#checkout').getByRole('button', { name: checkoutButton })).toBeDisabled();
@@ -160,7 +175,7 @@ test('sandbox checkout opens for the winner and only a signed webhook settles it
   await page.goto(session.cancelUrl);
   await expect(page.getByText('Payment · Payment processing', { exact: true })).toBeVisible();
   const payload = JSON.stringify({
-    id: 'evt_browser_fixture_paid', type: 'checkout.session.completed', livemode: false, account: 'acct_browserFixture',
+    id: 'evt_browser_fixture_paid', type: 'checkout.session.completed', livemode: false, account: attempt.stripe_account,
     data: { object: { id: session.id, metadata: { nonstop_test_attempt: attempt.id } } },
   });
   const stripe = new Stripe('sk_test_browser_fixture');

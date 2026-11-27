@@ -18,7 +18,7 @@ export async function GET() {
       await requireStripeSandbox(stripe);
       const account = await readSellerTestAccount({ stripe, admin }, user.id);
       // Refresh only an existing mapping. GET requests never provision accounts.
-      if (account) url = await sellerTestAccountLink(stripe, origin, account.id);
+      if (account) url = await sellerTestAccountLink(stripe, origin, account);
     } catch { /* Show a safe retry message without provider details. */ }
   }
   redirect(url);

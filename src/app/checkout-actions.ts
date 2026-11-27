@@ -8,7 +8,7 @@ import {
   testSellerAccount, verifiedTestIntent, verifyTestCheckout,
 } from "@/lib/stripe-test";
 import { isCheckoutOrder, isUuid } from "@/lib/transactions";
-import { getOrCreateSellerTestAccount, sellerTestAccountLink, SellerSetupRecoveryRequired } from "@/lib/seller-stripe-onboarding";
+import { getOrCreateSellerTestAccount, readSellerTestAccount, sellerTestAccountLink, SellerSetupRecoveryRequired } from "@/lib/seller-stripe-onboarding";
 
 const checkoutWindowSeconds = 2 * 60 * 60;
 
@@ -36,7 +36,8 @@ export async function startTestCheckout(form: FormData) {
     return { error: "Please select a delivery address" };
   }
 
-  const { stripe, admin } = stripeTestClients(setup.config);
+  const clients = stripeTestClients(setup.config);
+  const { stripe, admin } = clients;
   const returnUrl = `${setup.origin}/orders/${order.lot_id}`;
   let checkoutUrl: string;
   try {
@@ -46,8 +47,9 @@ export async function startTestCheckout(form: FormData) {
     }
     const accountId = current?.stripe_account ?? await testSellerAccount(admin, order.seller_id);
     if (!accountId) return { error: "The seller has not set up test payments." };
-    if (!current?.session_id && !sellerCanAcceptTestPayments(await stripe.accounts.retrieve(accountId))) {
-      return { error: "The seller’s Stripe account is not ready to accept payments." };
+    if (!current?.session_id) {
+      const account = await readSellerTestAccount(clients, order.seller_id, accountId);
+      if (!account || !sellerCanAcceptTestPayments(account)) return { error: "The seller's Stripe account is not ready to accept payments." };
     }
     const { data: attempt, error: reserveError } = await admin.rpc("reserve_test_checkout", {
       p_buyer: user.id, p_order: order.id, p_method: method,
@@ -101,8 +103,9 @@ export async function startTestCheckout(form: FormData) {
       checkoutUrl = `${returnUrl}?checkout=returned`;
     } else {
       if (!session.url) throw new Error("Checkout unavailable");
-      if (current?.session_id && !sellerCanAcceptTestPayments(await stripe.accounts.retrieve(stripeAccount))) {
-        return { error: "The seller’s Stripe account is not ready to accept payments." };
+      if (current?.session_id) {
+        const account = await readSellerTestAccount(clients, order.seller_id, stripeAccount);
+        if (!account || !sellerCanAcceptTestPayments(account)) return { error: "The seller's Stripe account is not ready to accept payments." };
       }
       checkoutUrl = session.url;
     }
@@ -122,8 +125,8 @@ export async function openSellerTestOnboarding() {
   let url: string;
   try {
     const clients = stripeTestClients(config);
-    const accountId = await getOrCreateSellerTestAccount(clients, user.id);
-    url = await sellerTestAccountLink(clients.stripe, origin, accountId);
+    const account = await getOrCreateSellerTestAccount(clients, user.id);
+    url = await sellerTestAccountLink(clients.stripe, origin, account);
   } catch (error) {
     return { error: error instanceof SellerSetupRecoveryRequired ? error.message :
       "Could not open Stripe onboarding. Please try again; your existing setup will be reused." };

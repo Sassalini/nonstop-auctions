@@ -42,6 +42,13 @@ const newOnboardingState = (active = false) => ({ active, accounts: new Map(), m
 let onboarding = newOnboardingState();
 function onboardingAccount(account) {
   const ready = onboarding.verification === 'ready';
+  if (account.object === 'v2.core.account') {
+    const status = ready ? 'active' : onboarding.verification === 'restricted' ? 'rejected' : 'pending';
+    return { ...account, configuration: { merchant: { capabilities: {
+      card_payments: { status }, stripe_balance: { payouts: { status } },
+    } } }, requirements: { entries: onboarding.verification === 'pending' ? [{ awaiting_action_from: 'stripe', errors: [] }] : [],
+      summary: onboarding.verification === 'additional' ? { minimum_deadline: { status: 'currently_due' } } : {} } };
+  }
   return { ...account, details_submitted: onboarding.verification !== 'incomplete', charges_enabled: ready, payouts_enabled: ready,
     capabilities: { card_payments: ready ? 'active' : 'inactive' },
     requirements: { currently_due: onboarding.verification === 'additional' ? ['representative.verification.document'] : [],
@@ -83,31 +90,48 @@ const server = createServer(async (req, res) => {
   const reply = (data, code = 200) => { res.writeHead(code); const payload = JSON.stringify(data); trace.bytes = Buffer.byteLength(payload); trace.rows = Array.isArray(data) ? data.length : 1; res.end(payload); };
   const readBody = async () => { const chunks = []; for await (const chunk of req) chunks.push(chunk); return Buffer.concat(chunks).toString(); };
   const body = async () => JSON.parse(await readBody() || '{}');
+  if (url.pathname.startsWith('/_test/stripe/v2/core/')) {
+    if (req.headers.authorization !== 'Bearer sk_test_browser_fixture') return reply({ error: { message: 'Invalid fixture key' } }, 403);
+    if (url.pathname.endsWith('/accounts') && req.method === 'POST') {
+      onboarding.createRequests++;
+      if (onboarding.createError) return reply({ error: { type: 'invalid_request_error', message: 'Synthetic account creation error' } }, 400);
+      const params = await body();
+      const key = req.headers['idempotency-key'];
+      const reservation = params.metadata?.nonstop_test_provisioning;
+      const responsibilities = params.defaults?.responsibilities;
+      if (!reservation || key !== `nonstop-test-seller-v2-${reservation}` || params.identity?.country !== 'GB' ||
+        responsibilities?.fees_collector !== 'stripe' || responsibilities?.losses_collector !== 'stripe' ||
+        params.dashboard !== 'full' || !params.configuration?.merchant?.capabilities?.card_payments?.requested ||
+        params.configuration?.recipient) return reply({ error: { message: 'Invalid v2 provisioning parameters' } }, 400);
+      if (!onboarding.keys.has(key)) {
+        const account = { id: `acct_onboarding${++onboarding.createCount}`, identity: { country: 'GB' }, object: 'v2.core.account',
+          applied_configurations: ['merchant'], dashboard: 'full', livemode: false,
+          defaults: { responsibilities: { ...responsibilities, requirements_collector: 'stripe' } }, metadata: params.metadata };
+        onboarding.accounts.set(account.id, account);
+        onboarding.keys.set(key, account.id);
+      }
+      return reply(onboardingAccount(onboarding.accounts.get(onboarding.keys.get(key))));
+    }
+    if (url.pathname.endsWith('/accounts')) return reply({ data: [...onboarding.accounts.values()], next_page_url: null });
+    if (url.pathname.endsWith('/account_links')) {
+      if (onboarding.linkError) return reply({ error: { type: 'invalid_request_error', message: 'Synthetic link creation error' } }, 400);
+      const { account, use_case: useCase } = await body();
+      if (!onboarding.accounts.has(account) || useCase?.type !== 'account_onboarding') return reply({ error: { message: 'Invalid account link' } }, 400);
+      onboarding.linkCount++;
+      onboarding.lastLink = { account, refresh: useCase.account_onboarding.refresh_url, return: useCase.account_onboarding.return_url };
+      return reply({ object: 'v2.core.account_link', account, livemode: false, url: `https://accounts.stripe.com/r/fixture-${onboarding.linkCount}` });
+    }
+    if (url.pathname.includes('/accounts/')) {
+      if (onboarding.statusError) return reply({ error: { message: 'Synthetic status lookup failure' } }, 400);
+      const account = onboarding.accounts.get(url.pathname.split('/').at(-1));
+      return account ? reply(onboardingAccount(account)) : reply({ error: { message: 'No such fixture account' } }, 404);
+    }
+  }
   if (url.pathname.startsWith('/_test/stripe/v1/')) {
     if (req.headers.authorization !== 'Bearer sk_test_browser_fixture') return reply({ error: { message: 'Invalid fixture key' } }, 403);
     if (url.pathname.endsWith('/balance')) return reply({ object: 'balance', livemode: false });
     if (url.pathname.endsWith('/account')) return reply({ id: 'acct_onboardingPlatform', object: 'account' });
     if (onboarding.active) {
-      if (url.pathname.endsWith('/accounts') && req.method === 'POST') {
-        onboarding.createRequests++;
-        if (onboarding.createError) return reply({ error: { type: 'invalid_request_error', message: 'Synthetic account creation error' } }, 400);
-        const form = new URLSearchParams(await readBody());
-        const key = req.headers['idempotency-key'];
-        const reservation = form.get('metadata[nonstop_test_provisioning]');
-        if (!key || key !== `nonstop-test-seller-v1-${reservation}` || form.get('country') !== 'GB' ||
-          form.get('controller[fees][payer]') !== 'account' || form.get('controller[losses][payments]') !== 'stripe' ||
-          form.get('controller[stripe_dashboard][type]') !== 'full' || form.get('capabilities[card_payments][requested]') !== 'true') {
-          return reply({ error: { message: 'Invalid onboarding fixture parameters' } }, 400);
-        }
-        if (!onboarding.keys.has(key)) {
-          const account = { id: `acct_onboarding${++onboarding.createCount}`, country: 'GB', object: 'account',
-            controller: { fees: { payer: 'account' }, losses: { payments: 'stripe' }, requirement_collection: 'stripe', stripe_dashboard: { type: 'full' } },
-            metadata: { nonstop_test_provisioning: reservation } };
-          onboarding.accounts.set(account.id, account); onboarding.keys.set(key, account.id);
-        }
-        return reply(onboardingAccount(onboarding.accounts.get(onboarding.keys.get(key))));
-      }
-      if (url.pathname.endsWith('/accounts')) return reply({ object: 'list', data: [...onboarding.accounts.values()], has_more: false });
       if (url.pathname.includes('/accounts/')) {
         if (onboarding.statusError) return reply({ error: { message: 'Synthetic status lookup failure' } }, 400);
         const account = onboarding.accounts.get(url.pathname.split('/').at(-1));
@@ -126,7 +150,7 @@ const server = createServer(async (req, res) => {
       id: stripeAccount, country: 'GB', details_submitted: stripeReady, charges_enabled: stripeReady,
       payouts_enabled: true, capabilities: { card_payments: 'active' },
     });
-    if (!stripeAttempt || req.headers['stripe-account'] !== stripeAccount) return reply({ error: { message: 'Invalid fixture scope' } }, 403);
+    if (!stripeAttempt || req.headers['stripe-account'] !== stripeAttempt.stripe_account) return reply({ error: { message: 'Invalid fixture scope' } }, 403);
     if (req.method === 'POST' && url.pathname.endsWith('/checkout/sessions')) {
       const form = new URLSearchParams(await readBody());
       if (req.headers['idempotency-key'] !== `nonstop-test-checkout-${stripeAttempt.id}` ||
@@ -166,7 +190,7 @@ const server = createServer(async (req, res) => {
       accountsEnabled=true;rooms=[room];lots=[{...createLot('SOLD'),seller_id:accountB,highest_bidder_id:accountA,winning_bid:275,sold_at:new Date().toISOString()}];
       addressRows=[];messageRows=[];eventRows=[];
       orderRows=[{id:'50000000-0000-0000-0000-000000000001',lot_id:id,buyer_id:accountA,seller_id:accountB,preview_started_at:new Date().toISOString(),created_at:new Date().toISOString(),version:0,payment_state:'NOT_RECORDED',shipping_state:'AWAITING_ADDRESS',address_snapshot:null,service:'',tracking:'',delivery_notes:'',dispatched_at:null,buyer_received_at:null,seller_delivery_reported_at:null}];
-      if (state.mode === 'checkout') Object.assign(orderRows[0], {
+      if (state.mode === 'checkout' || state.checkoutAfterOnboarding) Object.assign(orderRows[0], {
         payment_state: 'UNPAID', shipping_state: 'AWAITING_PAYMENT', winning_minor: 27500,
         terms_snapshot: { mode: 'both', postage_minor: 495, country: 'GB', postcode_areas: ['SW'],
           service: 'Royal Mail', handling_days: 2, collection_area: 'Central London' },
@@ -362,14 +386,17 @@ const server = createServer(async (req, res) => {
         return reply(account ? [{ seller_id: seller, stripe_account: account }] : []);
       }
       if (url.pathname.endsWith('/seller_stripe_test_provisioning')) {
-        const reservation = onboarding.reservations.get(url.searchParams.get('seller_id')?.slice(3));
+        const selector = url.searchParams.get('or');
+        const reservation = selector
+          ? [...onboarding.reservations.values()].find(intent => selector.includes(intent.id))
+          : onboarding.reservations.get(url.searchParams.get('seller_id')?.slice(3));
         return reply(reservation ? [reservation] : []);
       }
-      if (url.pathname.endsWith('/rpc/reserve_seller_stripe_test_account')) {
+      if (url.pathname.endsWith('/rpc/reserve_seller_stripe_test_account_v2')) {
         const data = await body();
         if (onboarding.mappings.has(data.p_seller)) return reply({ stripe_account: onboarding.mappings.get(data.p_seller) });
         const fresh = !onboarding.reservations.has(data.p_seller);
-        if (fresh) onboarding.reservations.set(data.p_seller, { id: randomUUID(), platform_account: data.p_platform, stripe_account: null, may_create: true });
+        if (fresh) onboarding.reservations.set(data.p_seller, { id: randomUUID(), seller_id: data.p_seller, platform_account: data.p_platform, stripe_account: null, may_create: true, api_version: 2 });
         return reply({ ...onboarding.reservations.get(data.p_seller), new_reservation: fresh });
       }
       if (url.pathname.endsWith('/rpc/bind_seller_stripe_test_account')) {
@@ -383,6 +410,7 @@ const server = createServer(async (req, res) => {
       }
     }
     if (url.pathname.endsWith('/seller_stripe_test_accounts')) return reply(stripeMapped ? [{ seller_id: accountB, stripe_account: stripeAccount }] : []);
+    if (url.pathname.endsWith('/seller_stripe_test_provisioning')) return reply([]);
     if (url.pathname.endsWith('/stripe_checkout_attempts')) return reply(stripeAttempt ? [stripeAttempt] : []);
     if (url.pathname.endsWith('/stripe_payment_events')) {
       const event = url.searchParams.get('id')?.slice(3);
@@ -391,14 +419,15 @@ const server = createServer(async (req, res) => {
     if (url.pathname.endsWith('/rpc/reserve_test_checkout')) {
       const data = await body();
       const order = orderRows.find(item => item.id === data.p_order && item.buyer_id === data.p_buyer);
-      if (!order || order.shipping_state !== 'AWAITING_PAYMENT' || data.p_account !== stripeAccount || !['delivery', 'collection'].includes(data.p_method)) {
+      const sellerAccount = onboarding.active ? onboarding.mappings.get(accountB) : stripeAccount;
+      if (!order || order.shipping_state !== 'AWAITING_PAYMENT' || data.p_account !== sellerAccount || !['delivery', 'collection'].includes(data.p_method)) {
         return reply({ message: 'Invalid fixture order' }, 400);
       }
       if (stripeAttempt) return reply(stripeAttempt);
       const address = addressRows.find(item => item.id === data.p_address && item.user_id === data.p_buyer);
       const postage = data.p_method === 'delivery' ? order.terms_snapshot.postage_minor : 0;
       if (data.p_method === 'delivery' && !address) return reply({ code: 'P0001', message: 'Choose your own saved address' }, 400);
-      stripeAttempt = { id: randomUUID(), order_id: order.id, stripe_account: stripeAccount, session_id: null,
+      stripeAttempt = { id: randomUUID(), order_id: order.id, stripe_account: sellerAccount, session_id: null,
         method: data.p_method, postage_minor: postage, total_minor: order.winning_minor + postage,
         pending_address: address?.details ?? null, created_at: new Date().toISOString() };
       Object.assign(order, { payment_state: 'PENDING', fulfilment_method: data.p_method, postage_minor: postage });
@@ -559,7 +588,7 @@ const child = spawn(process.execPath, ['node_modules/next/dist/bin/next', proces
     NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=./tests/helpers/stripe-fetch-fixture.mjs'].filter(Boolean).join(' '),
     STRIPE_TEST_CHECKOUT_ENABLED: process.env.TEST_STRIPE_CHECKOUT === '1' ? 'true' : 'false',
     STRIPE_TEST_APP_ORIGIN: 'http://127.0.0.1:3005', STRIPE_TEST_SECRET_KEY: 'sk_test_browser_fixture',
-    STRIPE_TEST_WEBHOOK_SECRET: 'whsec_browser_fixture', SUPABASE_SERVICE_ROLE_KEY: 'service_role_browser_fixture',
+    STRIPE_TEST_WEBHOOK_SECRET: 'whsec_browser_fixture', STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET: 'whsec_account_browser_fixture', SUPABASE_SERVICE_ROLE_KEY: 'service_role_browser_fixture',
     STRIPE_TEST_SUPABASE_URL: 'http://127.0.0.1:54399' },
 });
 const stop = () => { child.kill(); server.close(); };

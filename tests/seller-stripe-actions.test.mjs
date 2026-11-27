@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import Stripe from 'stripe';
 import { loadServerModule } from './helpers/load-server-module.mjs';
 
 function fixture({ user = { id: 'authenticated-seller' }, enabled = true, failure = false } = {}) {
@@ -23,7 +24,7 @@ function fixture({ user = { id: 'authenticated-seller' }, enabled = true, failur
       getOrCreateSellerTestAccount: async (_clients, id) => {
         provisions++; seller = id;
         if (failure) throw new Error('Synthetic provider failure with confidential details');
-        return 'acct_authenticatedSeller';
+        return { id: 'acct_authenticatedSeller' };
       },
       sellerTestAccountLink: async () => { links++; return 'https://connect.stripe.com/setup/synthetic'; },
     },
@@ -95,4 +96,89 @@ test('actual configuration rejects live credentials and mismatched sandbox setti
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   }
+});
+
+test('verified sandbox thin events reconcile the account; invalid signatures and live events cannot', async () => {
+  const stripe = new Stripe('sk_test_fixture');
+  const secret = 'whsec_account_synthetic';
+  const previous = process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET;
+  process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET = secret;
+  const accounts = [];
+  const { POST } = loadServerModule('../../src/app/api/stripe/account-events/route.ts', {
+    '@/lib/stripe-test': { stripeTestConfig: () => ({}), stripeTestClients: () => ({ stripe }) },
+    '@/lib/seller-stripe-onboarding': { reconcileSellerAccountEvent: async (_, id) => { accounts.push(id); } },
+  });
+  function request(livemode, invalid = false) {
+    const payload = JSON.stringify({ id: 'evt_fixture', object: 'v2.core.event', type: 'v2.core.account[requirements].updated',
+      livemode, related_object: { id: 'acct_fixture', type: 'v2.core.account', url: '/v2/core/accounts/acct_fixture' } });
+    const signature = stripe.webhooks.generateTestHeaderString({ payload, secret });
+    return new Request('https://auction.invalid/api/stripe/account-events', {
+      method: 'POST', body: invalid ? payload + ' ' : payload, headers: { 'stripe-signature': signature },
+    });
+  }
+  try {
+    assert.equal((await POST(request(false, true))).status, 400);
+    assert.equal((await POST(request(true))).status, 204);
+    assert.deepEqual(accounts, []);
+    assert.equal((await POST(request(false))).status, 204);
+    assert.deepEqual(accounts, ['acct_fixture']);
+  } finally {
+    if (previous === undefined) delete process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET;
+    else process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET = previous;
+  }
+});
+
+test('buyer Checkout stays blocked until the v2 seller is eligible and charges that seller directly', async () => {
+  const { sellerCanAcceptTestPayments } = await import('../src/lib/seller-payment-status.ts');
+  const account = { object: 'v2.core.account', id: 'acct_v2Seller', livemode: false, identity: { country: 'GB' },
+    configuration: { merchant: { capabilities: { card_payments: { status: 'active' },
+      stripe_balance: { payouts: { status: 'pending' } } } } },
+    requirements: { entries: [], summary: {} } };
+  const lot = '00000000-0000-0000-0000-000000000777';
+  const order = { id: 'order-fixture', lot_id: lot, seller_id: 'seller-fixture', winning_minor: 5000, fulfilment_method: null };
+  const attempt = { id: 'attempt-fixture', stripe_account: account.id, total_minor: 5000, postage_minor: 0 };
+  let creates = 0;
+  const stripe = new Stripe('sk_test_fixture', { maxNetworkRetries: 0,
+    httpClient: Stripe.createFetchHttpClient(async (input, init) => {
+      creates++;
+      assert.equal(new URL(input).pathname, '/v1/checkout/sessions');
+      assert.equal(new Headers(init.headers).get('Stripe-Account'), account.id);
+      const form = new URLSearchParams(init.body);
+      assert.equal(form.get('line_items[0][price_data][currency]'), 'gbp');
+      assert.equal(form.get('line_items[0][price_data][unit_amount]'), '5000');
+      assert.equal([...form.keys()].some(key => /transfer_data|application_fee/.test(key)), false);
+      return Response.json({ id: 'cs_test_fixture', status: 'open', url: 'https://checkout.stripe.com/c/pay/fixture' });
+    }),
+  });
+  const admin = { rpc: async name => ({
+    data: name === 'reserve_test_checkout' ? attempt : true, error: null,
+  }) };
+  const redirects = url => { throw Object.assign(new Error('Next redirect'), { url }); };
+  const { startTestCheckout } = loadServerModule('../../src/app/checkout-actions.ts', {
+    'next/navigation': { redirect: redirects },
+    '@/lib/supabase/server': { createSupabaseServerClient: async () => ({
+      auth: { getUser: async () => ({ data: { user: { id: 'buyer-fixture' } } }) },
+      from: () => ({ select() { return this; }, eq() { return this; }, maybeSingle: async () => ({ data: order }) }),
+    }) },
+    '@/lib/transactions': { isUuid: value => value === lot, isCheckoutOrder: () => true },
+    '@/lib/seller-stripe-onboarding': { readSellerTestAccount: async (_, id, expected) => {
+      assert.equal(id, order.seller_id);
+      assert.equal(expected, account.id);
+      return account;
+    } },
+    '@/lib/stripe-test': {
+      stripeTestCheckoutSetup: () => ({ origin: 'https://auction.invalid' }), stripeTestClients: () => ({ stripe, admin }),
+      activeTestCheckout: async () => null, testSellerAccount: async () => account.id, sellerCanAcceptTestPayments,
+      canRetryTestCheckoutCreation: () => true, testCheckoutCreatedAt: () => Math.floor(Date.now() / 1000),
+      testCheckoutSessionState: () => 'open', verifyTestCheckout: () => {}, verifiedTestIntent: () => null,
+    },
+  });
+  const form = new FormData();
+  form.set('lot', lot);
+  form.set('method', 'collection');
+  assert.match((await startTestCheckout(form)).error, /not ready to accept payments/);
+  assert.equal(creates, 0);
+  account.configuration.merchant.capabilities.stripe_balance.payouts.status = 'active';
+  await assert.rejects(startTestCheckout(form), error => error.url === 'https://checkout.stripe.com/c/pay/fixture');
+  assert.equal(creates, 1);
 });

@@ -12,7 +12,7 @@ async function signIn(page: Page, email = 'two@example.test') {
 test.beforeEach(async ({ request, context }) => {
   test.skip(process.env.TEST_STRIPE_CHECKOUT !== '1', 'Requires the explicit local sandbox fixture flag');
   await request.post(`${fixture}/state`, { data: { mode: 'onboarding' } });
-  await context.route('https://connect.stripe.com/**', route => route.fulfill({ contentType: 'text/html', body: '<h1>Stripe onboarding fixture</h1>' }));
+  await context.route(/https:\/\/(connect|accounts)\.stripe\.com\//, route => route.fulfill({ contentType: 'text/html', body: '<h1>Stripe onboarding fixture</h1>' }));
 });
 
 test('new seller starts setup and return checks incomplete verification before reporting readiness', async ({ page, request }) => {
