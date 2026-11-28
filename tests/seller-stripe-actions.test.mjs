@@ -98,34 +98,129 @@ test('actual configuration rejects live credentials and mismatched sandbox setti
   }
 });
 
-test('verified sandbox thin events reconcile the account; invalid signatures and live events cannot', async () => {
-  const stripe = new Stripe('sk_test_fixture');
+test('signed thin pings and account notifications stay on separate paths', async t => {
+  const stripe = new Stripe('sk_test_fixture', {
+    httpClient: Stripe.createFetchHttpClient(async () => assert.fail('Unexpected Stripe API call')),
+  });
   const secret = 'whsec_account_synthetic';
   const previous = process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET;
   process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET = secret;
+  const warnings = t.mock.method(console, 'warn', () => {});
+  t.mock.method(console, 'info', () => {});
   const accounts = [];
   const { POST } = loadServerModule('../../src/app/api/stripe/account-events/route.ts', {
     '@/lib/stripe-test': { stripeTestConfig: () => ({}), stripeTestClients: () => ({ stripe }) },
     '@/lib/seller-stripe-onboarding': { reconcileSellerAccountEvent: async (_, id) => { accounts.push(id); } },
   });
-  function request(livemode, invalid = false) {
-    const payload = JSON.stringify({ id: 'evt_fixture', object: 'v2.core.event', type: 'v2.core.account[requirements].updated',
-      livemode, related_object: { id: 'acct_fixture', type: 'v2.core.account', url: '/v2/core/accounts/acct_fixture' } });
-    const signature = stripe.webhooks.generateTestHeaderString({ payload, secret });
+  const accountEvent = {
+    id: 'evt_fixture', object: 'v2.core.event', type: 'v2.core.account[requirements].updated', livemode: false,
+    related_object: { id: 'acct_fixture', type: 'v2.core.account', url: '/v2/core/accounts/acct_fixture' },
+  };
+  const ping = {
+    id: 'evt_pingFixture', object: 'v2.core.event', type: 'v2.core.event_destination.ping', livemode: false,
+    related_object: { id: 'ed_test_fixture', type: 'v2.core.event_destination', url: '/v2/core/event_destinations/ed_test_fixture' },
+  };
+  function request(event, { tamper = false, signingSecret = secret } = {}) {
+    const payload = JSON.stringify(event);
+    const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: signingSecret });
     return new Request('https://auction.invalid/api/stripe/account-events', {
-      method: 'POST', body: invalid ? payload + ' ' : payload, headers: { 'stripe-signature': signature },
+      method: 'POST', body: tamper ? payload + ' ' : payload, headers: { 'stripe-signature': signature },
     });
   }
   try {
-    assert.equal((await POST(request(false, true))).status, 400);
-    assert.equal((await POST(request(true))).status, 204);
+    assert.equal((await POST(request(ping))).status, 200);
+    assert.equal((await POST(request(ping))).status, 200);
+    assert.equal((await POST(request(ping, { tamper: true }))).status, 400);
+    assert.equal((await POST(request(ping, { signingSecret: 'whsec_snapshot_synthetic' }))).status, 400);
+    assert.equal((await POST(request({ ...ping, object: 'event' }))).status, 400);
+    assert.deepEqual(warnings.mock.calls.map(call => call.arguments), [
+      ['Stripe account webhook: signature verification failed'],
+      ['Stripe account webhook: signature verification failed'],
+      ['Stripe account webhook: could not read or parse thin notification'],
+    ]);
+    assert.equal((await POST(request({ ...ping, livemode: true }))).status, 400);
+    assert.equal((await POST(request({ ...ping, related_object: accountEvent.related_object }))).status, 400);
+    assert.equal((await POST(request({ ...accountEvent, livemode: true }))).status, 400);
+    assert.equal((await POST(request({ ...accountEvent, related_object: ping.related_object }))).status, 204);
+    assert.equal((await POST(request({
+      ...accountEvent, related_object: { ...accountEvent.related_object, id: ping.related_object.id },
+    }))).status, 204);
     assert.deepEqual(accounts, []);
-    assert.equal((await POST(request(false))).status, 204);
+    assert.equal((await POST(request(accountEvent))).status, 204);
     assert.deepEqual(accounts, ['acct_fixture']);
   } finally {
     if (previous === undefined) delete process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET;
     else process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET = previous;
   }
+});
+
+test('a signed connected-account Checkout event settles once and platform events are ignored', async () => {
+  const account = 'acct_sellerFixture';
+  const attemptId = '00000000-0000-0000-0000-000000000123';
+  const attempt = { id: attemptId, stripe_account: account, session_id: 'cs_test_fixture', total_minor: 5000 };
+  const eventId = 'evt_paidFixture';
+  const secret = 'whsec_snapshot_synthetic';
+  let stripeReads = 0;
+  const stripe = new Stripe('sk_test_fixture', {
+    maxNetworkRetries: 0,
+    httpClient: Stripe.createFetchHttpClient(async (input, init) => {
+      stripeReads++;
+      assert.equal(new URL(input).pathname, '/v1/checkout/sessions/cs_test_fixture');
+      assert.equal(new Headers(init.headers).get('Stripe-Account'), account);
+      return Response.json({
+        id: attempt.session_id, livemode: false, mode: 'payment', currency: 'gbp', payment_method_types: ['card'],
+        amount_total: attempt.total_minor, metadata: { nonstop_test_attempt: attemptId },
+        payment_status: 'paid', status: 'complete',
+        payment_intent: { id: 'pi_fixture', livemode: false, currency: 'gbp', status: 'succeeded',
+          amount: attempt.total_minor, amount_received: attempt.total_minor, metadata: { nonstop_test_attempt: attemptId } },
+      });
+    }),
+  });
+  const recorded = [];
+  const admin = {
+    from: table => ({
+      select() { return this; },
+      eq(field, id) { assert.equal(field, 'id'); this.id = id; return this; },
+      async maybeSingle() {
+        if (table === 'stripe_checkout_attempts') {
+          assert.equal(this.id, attemptId);
+          return { data: attempt };
+        }
+        assert.equal(table, 'stripe_payment_events');
+        return { data: recorded.some(event => event.p_event === this.id) ? { id: this.id } : null };
+      },
+    }),
+    async rpc(name, event) {
+      assert.equal(name, 'record_test_payment');
+      recorded.push(event);
+      return { error: null };
+    },
+  };
+  const stripeTest = loadServerModule('../../src/lib/stripe-test.ts', { './seller-payment-status': {} });
+  const { POST } = loadServerModule('../../src/app/api/stripe/webhook/route.ts', {
+    '@/lib/stripe-test': { ...stripeTest, stripeTestConfig: () => ({ signingSecret: secret }),
+      stripeTestClients: () => ({ stripe, admin }) },
+    '@/lib/transactions': { isUuid: value => value === attemptId },
+  });
+  function deliver(eventAccount) {
+    const body = JSON.stringify({ id: eventId, object: 'event', type: 'checkout.session.completed', livemode: false,
+      account: eventAccount, data: { object: { id: attempt.session_id, metadata: { nonstop_test_attempt: attemptId } } } });
+    const signature = stripe.webhooks.generateTestHeaderString({ payload: body, secret });
+    return POST(new Request('https://auction.invalid/api/stripe/webhook', {
+      method: 'POST', headers: { 'stripe-signature': signature }, body,
+    }));
+  }
+  assert.equal((await deliver(undefined)).status, 204);
+  assert.equal((await deliver('acct_otherSeller')).status, 204);
+  assert.equal(recorded.length, 0);
+  assert.equal(stripeReads, 0);
+  assert.equal((await deliver(account)).status, 204);
+  assert.equal((await deliver(account)).status, 204);
+  assert.equal(stripeReads, 1);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].p_event, eventId);
+  assert.equal(recorded[0].p_account, account);
+  assert.equal(recorded[0].p_kind, 'paid');
 });
 
 test('buyer Checkout stays blocked until the v2 seller is eligible and charges that seller directly', async () => {

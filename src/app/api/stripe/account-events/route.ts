@@ -11,33 +11,71 @@ const accountEvents = new Set([
 
 export async function POST(request: Request) {
   const config = stripeTestConfig();
+  if (!config) {
+    console.warn("Stripe account webhook: sandbox configuration unavailable");
+    return new Response(null, { status: 503 });
+  }
   const secret = process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET;
-  if (!config || !secret?.startsWith("whsec_")) return new Response(null, { status: 503 });
+  if (!secret?.startsWith("whsec_")) {
+    console.warn("Stripe account webhook: thin signing secret unavailable or invalid format");
+    return new Response(null, { status: 503 });
+  }
   const signature = request.headers.get("stripe-signature");
-  if (!signature || signature.length > 4096 || Number(request.headers.get("content-length")) > 1024 * 1024) {
+  if (!signature || signature.length > 4096) {
+    console.warn("Stripe account webhook: missing or oversized signature header");
     return new Response(null, { status: 400 });
+  }
+  if (Number(request.headers.get("content-length")) > 1024 * 1024) {
+    console.warn("Stripe account webhook: oversized payload");
+    return new Response(null, { status: 413 });
   }
 
   const clients = stripeTestClients(config);
   let event: Awaited<ReturnType<typeof clients.stripe.parseEventNotificationAsync>>;
   try {
-    const body = await request.text();
-    if (body.length > 1024 * 1024) return new Response(null, { status: 413 });
+    const body = new Uint8Array(await request.arrayBuffer());
+    if (body.byteLength > 1024 * 1024) {
+      console.warn("Stripe account webhook: oversized payload");
+      return new Response(null, { status: 413 });
+    }
     event = await clients.stripe.parseEventNotificationAsync(body, signature, secret, undefined, Stripe.createSubtleCryptoProvider());
-  } catch {
+  } catch (error) {
+    const invalidSignature = error instanceof Error && "type" in error &&
+      error.type === "StripeSignatureVerificationError";
+    console.warn(invalidSignature
+      ? "Stripe account webhook: signature verification failed"
+      : "Stripe account webhook: could not read or parse thin notification");
     return new Response(null, { status: 400 });
   }
 
+  if (event.livemode !== false) {
+    console.warn("Stripe account webhook: rejected non-sandbox notification");
+    return new Response(null, { status: 400 });
+  }
+  const related = "related_object" in event ? event.related_object : null;
+  const relatedId = related && typeof related === "object" && "id" in related ? related.id : undefined;
+  if (event.type === "v2.core.event_destination.ping") {
+    if (related?.type !== "v2.core.event_destination" || typeof relatedId !== "string" ||
+      !/^ed_test_[A-Za-z0-9]+$/.test(relatedId)) {
+      console.warn("Stripe account webhook: rejected invalid sandbox destination ping");
+      return new Response(null, { status: 400 });
+    }
+    console.info("Stripe account webhook: verified sandbox destination ping");
+    return new Response(null, { status: 200 });
+  }
+
   try {
-    const account = "related_object" in event ? event.related_object : null;
-    if (event.livemode === false && accountEvents.has(event.type) &&
-      account?.type === "v2.core.account" && "id" in account &&
-      typeof account.id === "string" && /^acct_[A-Za-z0-9]+$/.test(account.id)) {
-      await reconcileSellerAccountEvent(clients, account.id);
+    if (accountEvents.has(event.type)) {
+      if (related?.type === "v2.core.account" && typeof relatedId === "string" &&
+        /^acct_[A-Za-z0-9]+$/.test(relatedId)) {
+        await reconcileSellerAccountEvent(clients, relatedId);
+      } else {
+        console.warn("Stripe account webhook: ignored account notification with invalid related object");
+      }
     }
     return new Response(null, { status: 204 });
   } catch {
-    console.error("Stripe test account event requires reconciliation", event.id, event.type);
+    console.error("Stripe account webhook: seller account event requires reconciliation");
     return new Response(null, { status: 503 });
   }
 }

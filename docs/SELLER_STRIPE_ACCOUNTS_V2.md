@@ -37,13 +37,17 @@ Stripe documents the current stable version separately in its API versioning gui
    rollout with the migration. Migration 021 revokes the legacy reserve RPC
    from the old Worker, so seller provisioning through that Worker stops until
    the new code is deployed.
-3. In Stripe Workbench, keep the existing connected-account snapshot event
-   destination for Checkout, PaymentIntent, refund and dispute events. Add a
-   sandbox thin event destination at /api/stripe/account-events and subscribe to
+3. In Stripe Workbench, use **Connected accounts** for the sandbox snapshot
+   destination at /api/stripe/webhook and set its signing secret as
+   STRIPE_TEST_WEBHOOK_SECRET. See the
+   [payment event list](PAYMENTS_AND_CONNECT_READINESS.md#local-and-staging-setup).
+   Use **Your account** for the sandbox thin destination at
+   /api/stripe/account-events and subscribe to
    v2.core.account.created, v2.core.account.updated,
    v2.core.account[requirements].updated and
    v2.core.account[configuration.merchant].capability_status_updated. Set its
-   separate signing secret as STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET.
+   separate signing secret as STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET. A signed sandbox
+   destination ping should receive HTTP 200 and leaves seller records untouched.
 4. Verify the deployed staging Worker has STRIPE_TEST_CHECKOUT_ENABLED=true,
    STRIPE_TEST_SECRET_KEY, STRIPE_TEST_WEBHOOK_SECRET, STRIPE_TEST_APP_ORIGIN,
    STRIPE_TEST_SUPABASE_URL matching NEXT_PUBLIC_SUPABASE_URL, and the matching
