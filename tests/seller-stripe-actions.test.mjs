@@ -106,7 +106,7 @@ test('signed thin pings and account notifications stay on separate paths', async
   const previous = process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET;
   process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET = secret;
   const warnings = t.mock.method(console, 'warn', () => {});
-  t.mock.method(console, 'info', () => {});
+  const info = t.mock.method(console, 'info', () => {});
   const accounts = [];
   const { POST } = loadServerModule('../../src/app/api/stripe/account-events/route.ts', {
     '@/lib/stripe-test': { stripeTestConfig: () => ({}), stripeTestClients: () => ({ stripe }) },
@@ -116,28 +116,34 @@ test('signed thin pings and account notifications stay on separate paths', async
     id: 'evt_fixture', object: 'v2.core.event', type: 'v2.core.account[requirements].updated', livemode: false,
     related_object: { id: 'acct_fixture', type: 'v2.core.account', url: '/v2/core/accounts/acct_fixture' },
   };
+  const destinationId = 'ed_test_61Vpr03Qc3Caq24uB16Fixture';
   const ping = {
-    id: 'evt_pingFixture', object: 'v2.core.event', type: 'v2.core.event_destination.ping', livemode: false,
-    related_object: { id: 'ed_test_fixture', type: 'v2.core.event_destination', url: '/v2/core/event_destinations/ed_test_fixture' },
+    id: 'evt_test_pingFixture', object: 'v2.core.event', type: 'v2.core.event_destination.ping', livemode: false,
+    created: '2026-11-27T18:31:08.334Z',
+    related_object: { id: destinationId, type: 'v2.core.event_destination',
+      url: `/v2/core/event_destinations/${destinationId}` },
+    reason: { type: 'request', request: { id: 'req_fixture', idempotency_key: 'fixture-key' } },
   };
-  function request(event, { tamper = false, signingSecret = secret } = {}) {
-    const payload = JSON.stringify(event);
-    const signature = stripe.webhooks.generateTestHeaderString({ payload, secret: signingSecret });
+  function request(event, { tamper = false, signingSecret = secret, signed = true } = {}) {
+    const payload = JSON.stringify(event, null, 2);
+    const headers = signed
+      ? { 'stripe-signature': stripe.webhooks.generateTestHeaderString({ payload, secret: signingSecret }) }
+      : {};
     return new Request('https://auction.invalid/api/stripe/account-events', {
-      method: 'POST', body: tamper ? payload + ' ' : payload, headers: { 'stripe-signature': signature },
+      method: 'POST', body: tamper ? payload + ' ' : payload, headers,
     });
   }
   try {
     assert.equal((await POST(request(ping))).status, 200);
     assert.equal((await POST(request(ping))).status, 200);
+    delete process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET;
+    assert.equal((await POST(request(ping))).status, 503);
+    process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET = secret;
+    assert.equal((await POST(request(ping, { signed: false }))).status, 400);
     assert.equal((await POST(request(ping, { tamper: true }))).status, 400);
     assert.equal((await POST(request(ping, { signingSecret: 'whsec_snapshot_synthetic' }))).status, 400);
     assert.equal((await POST(request({ ...ping, object: 'event' }))).status, 400);
-    assert.deepEqual(warnings.mock.calls.map(call => call.arguments), [
-      ['Stripe account webhook: signature verification failed'],
-      ['Stripe account webhook: signature verification failed'],
-      ['Stripe account webhook: could not read or parse thin notification'],
-    ]);
+    assert.equal((await POST(request({ ...ping, type: 'v2.core.account_person.updated' }))).status, 204);
     assert.equal((await POST(request({ ...ping, livemode: true }))).status, 400);
     assert.equal((await POST(request({ ...ping, related_object: accountEvent.related_object }))).status, 400);
     assert.equal((await POST(request({ ...accountEvent, livemode: true }))).status, 400);
@@ -148,6 +154,23 @@ test('signed thin pings and account notifications stay on separate paths', async
     assert.deepEqual(accounts, []);
     assert.equal((await POST(request(accountEvent))).status, 204);
     assert.deepEqual(accounts, ['acct_fixture']);
+    const diagnostics = calls => calls.mock.calls.map(call => call.arguments);
+    const entry = (reason, status) => [{ route: 'stripe_account_events', reason, status }];
+    assert.deepEqual(diagnostics(warnings), [
+      entry('missing_webhook_secret', 503),
+      entry('missing_signature_header', 400),
+      entry('invalid_signature', 400),
+      entry('invalid_signature', 400),
+      entry('thin_event_parse_failed', 400),
+      entry('live_mode_rejected', 400),
+      entry('invalid_related_object', 400),
+      entry('live_mode_rejected', 400),
+      entry('invalid_related_object', 204),
+      entry('invalid_related_object', 204),
+    ]);
+    assert.deepEqual(diagnostics(info), [
+      entry('ping_acknowledged', 200), entry('ping_acknowledged', 200), entry('unsupported_event_type', 204),
+    ]);
   } finally {
     if (previous === undefined) delete process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET;
     else process.env.STRIPE_TEST_ACCOUNT_WEBHOOK_SECRET = previous;
